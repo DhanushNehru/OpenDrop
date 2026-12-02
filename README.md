@@ -42,7 +42,7 @@ Transfer files across your local network directly from device to device using We
 OpenDrop lets you share files instantly — no accounts, no cloud storage, no middleman. It works in two modes:
 
 - **Same-Network Transfer** — Peer-to-peer, directly between devices on the same Wi-Fi. Files never touch any server.
-- **Share via Link** — Upload a file and get a shareable download link that expires in 24 hours.
+- **Share via Link** — Upload a file and get a shareable download link that expires in 24 hours. Upload several files at once and get one link to a page that lists them, with a download button for each file and a "Download all" zip.
 
 ---
 
