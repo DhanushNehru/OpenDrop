@@ -1155,75 +1155,64 @@ shareFileInput.addEventListener('change', async (e) => {
 });
 
 function showBatchShareResult(data) {
-    modalTitle.textContent = `${data.files.length} File${data.files.length > 1 ? 's' : ''} Ready to Share`;
-     // Clear any existing content
-     modalContent.innerHTML = '';
-     // Create the file list container
-     const fileListContainer = document.createElement('div');
-     fileListContainer.className = 'file-list';
-     data.files.forEach((f, i) => {
-         // File list item
-         const fileListItem = document.createElement('div');
-         fileListItem.className = 'file-list-item';
-         const checkIcon = document.createElement('i');
-         checkIcon.className = 'ri-check-double-line';
-         fileListItem.appendChild(checkIcon);
-         const fileDetails = document.createElement('div');
-         fileDetails.className = 'file-details';
-         const fileNameSpan = document.createElement('span');
-         fileNameSpan.className = 'file-name';
-         fileNameSpan.textContent = f.name;
-         const fileSizeSpan = document.createElement('span');
-         fileSizeSpan.className = 'file-size';
-         fileSizeSpan.textContent = formatSize(f.size);
-         fileDetails.appendChild(fileNameSpan);
-         fileDetails.appendChild(fileSizeSpan);
-         fileListItem.appendChild(fileDetails);
-         fileListContainer.appendChild(fileListItem);
-         // Share link box
-         const shareLinkBox = document.createElement('div');
-         shareLinkBox.className = 'share-link-box';
-         const input = document.createElement('input');
-         input.type = 'text';
-         input.id = `shareLink${i}`;
-         input.value = f.url;
-         input.readOnly = true;
-         const copyButton = document.createElement('button');
-         copyButton.className = 'btn-copy';
-         copyButton.id = `copyBtn${i}`;
-         copyButton.title = 'Copy link';
-         copyButton.setAttribute('aria-label', 'Copy link');
-         const copyIcon = document.createElement('i');
-         copyIcon.className = 'ri-file-copy-line';
-         copyButton.appendChild(copyIcon);
-         shareLinkBox.appendChild(input);
-         shareLinkBox.appendChild(copyButton);
-         fileListContainer.appendChild(shareLinkBox);
-     });
-     modalContent.appendChild(fileListContainer);
-     const expiresNote = document.createElement('p');
-     expiresNote.className = 'share-link-note';
-     expiresNote.textContent = `Links expire in ${data.expiresIn}`;
-     modalContent.appendChild(expiresNote);
+    const count = data.files.length;
+    modalTitle.textContent = `${count} File${count > 1 ? 's' : ''} Ready to Share`;
+    modalContent.innerHTML = '';
 
-
-    modalActions.innerHTML = `
-        <button class="btn btn-secondary" id="btnCopyAll">Copy All Links</button>
-        <button class="btn btn-primary" id="btnCloseShare">Done</button>
-    `;
-
-    data.files.forEach((f, i) => {
-        document.getElementById(`copyBtn${i}`).onclick = () => {
-            navigator.clipboard.writeText(f.url).then(() => {
-                showToast('Link copied!', 'success');
-            });
-        };
+    // File list (names and sizes only)
+    const fileListContainer = document.createElement('div');
+    fileListContainer.className = 'file-list';
+    data.files.forEach((f) => {
+        const fileListItem = document.createElement('div');
+        fileListItem.className = 'file-list-item';
+        const checkIcon = document.createElement('i');
+        checkIcon.className = 'ri-check-double-line';
+        fileListItem.appendChild(checkIcon);
+        const fileDetails = document.createElement('div');
+        fileDetails.className = 'file-details';
+        const fileNameSpan = document.createElement('span');
+        fileNameSpan.className = 'file-name';
+        fileNameSpan.textContent = f.name;
+        const fileSizeSpan = document.createElement('span');
+        fileSizeSpan.className = 'file-size';
+        fileSizeSpan.textContent = formatSize(f.size);
+        fileDetails.appendChild(fileNameSpan);
+        fileDetails.appendChild(fileSizeSpan);
+        fileListItem.appendChild(fileDetails);
+        fileListContainer.appendChild(fileListItem);
     });
+    modalContent.appendChild(fileListContainer);
 
-    document.getElementById('btnCopyAll').onclick = () => {
-        const allLinks = data.files.map(f => f.url).join('\n');
-        navigator.clipboard.writeText(allLinks).then(() => {
-            showToast('All links copied to clipboard!', 'success');
+    // One shareable link for the whole upload
+    const shareLinkBox = document.createElement('div');
+    shareLinkBox.className = 'share-link-box';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.id = 'shareLink';
+    input.value = data.url;
+    input.readOnly = true;
+    const copyButton = document.createElement('button');
+    copyButton.className = 'btn-copy';
+    copyButton.id = 'copyBtn';
+    copyButton.title = 'Copy link';
+    copyButton.setAttribute('aria-label', 'Copy link');
+    const copyIcon = document.createElement('i');
+    copyIcon.className = 'ri-file-copy-line';
+    copyButton.appendChild(copyIcon);
+    shareLinkBox.appendChild(input);
+    shareLinkBox.appendChild(copyButton);
+    modalContent.appendChild(shareLinkBox);
+
+    const expiresNote = document.createElement('p');
+    expiresNote.className = 'share-link-note';
+    expiresNote.textContent = `Link expires in ${data.expiresIn}`;
+    modalContent.appendChild(expiresNote);
+
+    modalActions.innerHTML = '<button class="btn btn-primary" id="btnCloseShare">Done</button>';
+
+    copyButton.onclick = () => {
+        navigator.clipboard.writeText(data.url).then(() => {
+            showToast('Link copied!', 'success');
         });
     };
 
