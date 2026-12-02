@@ -193,6 +193,94 @@ describe('Batch Upload', () => {
   });
 });
 
+// Batch link tests
+describe('Batch Link', () => {
+  let batch;
+
+  beforeAll(async () => {
+    const res = await request(baseURL)
+      .post('/upload-batch')
+      .attach('files', Buffer.from('hello'), 'a.txt')
+      .attach('files', Buffer.from('world!'), 'a.txt')
+      .attach('files', Buffer.from('<b>x</b>'), '<b>.txt');
+    batch = res.body;
+  });
+
+  it('returns one batch link plus file names and sizes', () => {
+    expect(batch.url).toMatch(/\/batch\/[^/]+$/);
+    expect(batch.zipUrl).toMatch(/\/batch\/[^/]+\/zip$/);
+    expect(batch.files.map((f) => f.name)).toEqual(['a.txt', 'a.txt', '<b>.txt']);
+    expect(batch.files.map((f) => f.size)).toEqual([5, 6, 8]);
+    expect(batch.totalSize).toBe(19);
+  });
+
+  it('keeps a direct link for a single file', async () => {
+    const res = await request(baseURL)
+      .post('/upload-batch')
+      .attach('files', Buffer.from('solo'), 'solo.txt');
+    expect(res.status).toBe(200);
+    expect(res.body.url).toMatch(/\/download\//);
+    expect(res.body.batchId).toBeUndefined();
+  });
+
+  it('shows a page listing the files, with names escaped', async () => {
+    const res = await request(baseURL).get(`/batch/${batch.batchId}`);
+    expect(res.status).toBe(200);
+    expect(res.text).toContain('a.txt');
+    expect(res.text).toContain('&lt;b&gt;.txt');
+    expect(res.text).not.toContain('<b>.txt');
+    expect(res.text).toContain(`/batch/${batch.batchId}/zip`);
+  });
+
+  it('downloads each file from the batch', async () => {
+    const res = await request(baseURL).get(`/batch/${batch.batchId}/file/${batch.files[1].id}`);
+    expect(res.status).toBe(200);
+    expect(res.text).toBe('world!');
+  });
+
+  it('downloads all files as a valid zip', async () => {
+    const res = await request(baseURL)
+      .get(`/batch/${batch.batchId}/zip`)
+      .buffer(true)
+      .parse((r, cb) => {
+        const chunks = [];
+        r.on('data', (c) => chunks.push(c));
+        r.on('end', () => cb(null, Buffer.concat(chunks)));
+      });
+    expect(res.status).toBe(200);
+    expect(res.headers['content-type']).toContain('application/zip');
+    const buf = res.body;
+    expect(buf.readUInt32LE(0)).toBe(0x04034b50);
+    expect(buf.readUInt32LE(buf.length - 22)).toBe(0x06054b50);
+    expect(buf.readUInt16LE(buf.length - 22 + 10)).toBe(3);
+    const text = buf.toString('latin1');
+    expect(text).toContain('hello');
+    expect(text).toContain('world!');
+    expect(text).toContain('a (1).txt');
+  });
+
+  it('returns 404 for unknown batches and files', async () => {
+    expect((await request(baseURL).get('/batch/nope')).status).toBe(404);
+    expect((await request(baseURL).get('/batch/nope/zip')).status).toBe(404);
+    expect((await request(baseURL).get(`/batch/${batch.batchId}/file/nope`)).status).toBe(404);
+  });
+
+  it('removes every file in the batch together on expiry', async () => {
+    const res = await request(baseURL)
+      .post('/upload-batch')
+      .attach('files', Buffer.from('1'), 'x.txt')
+      .attach('files', Buffer.from('2'), 'y.txt');
+    const { batchId, files } = res.body;
+    serverModule.uploadedBatches.get(batchId).expiresAt = Date.now() - 1;
+
+    expect((await request(baseURL).get(`/batch/${batchId}`)).status).toBe(410);
+    expect((await request(baseURL).get(`/batch/${batchId}`)).status).toBe(404);
+    for (const f of files) {
+      expect((await request(baseURL).get(`/download/${f.id}`)).status).toBe(404);
+    }
+  });
+});
+
 // WebSocket signaling tests
 describe('WebSocket Tests', () => {
   // First client should receive an init message with its generated id.
