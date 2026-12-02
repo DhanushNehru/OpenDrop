@@ -67,6 +67,166 @@ if (!fs.existsSync(UPLOADS_DIR)) {
 // In-memory metadata store: id -> { originalName, mimeType, filePath, expiresAt }
 const uploadedFiles = new Map();
 
+// In-memory batch store: batchId -> { fileIds: string[], expiresAt }
+// A batch groups several uploaded files behind one shareable link.
+const uploadedBatches = new Map();
+
+function escapeHtml(str) {
+    return String(str).replace(/[&<>"']/g, (c) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[c]));
+}
+
+function formatBytes(bytes) {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+// Remove every file in a batch together, then the batch itself.
+function removeBatch(batchId) {
+    const batch = uploadedBatches.get(batchId);
+    if (!batch) return;
+    for (const fileId of batch.fileIds) {
+        const meta = uploadedFiles.get(fileId);
+        if (meta) fs.unlink(meta.filePath, () => {});
+        uploadedFiles.delete(fileId);
+    }
+    uploadedBatches.delete(batchId);
+}
+
+// Returns the live batch, or null after sending a 404/410 response.
+function getLiveBatch(req, res) {
+    const batchId = req.params.id;
+    const batch = uploadedBatches.get(batchId);
+    if (!batch) {
+        res.status(404).send('Batch not found or has expired.');
+        return null;
+    }
+    if (Date.now() > batch.expiresAt) {
+        removeBatch(batchId);
+        res.status(410).send('Batch has expired.');
+        return null;
+    }
+    return batch;
+}
+
+// CRC-32 (needed by the zip format).
+const CRC_TABLE = (() => {
+    const table = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        table[n] = c >>> 0;
+    }
+    return table;
+})();
+
+function crc32Update(crc, buf) {
+    let c = crc ^ 0xffffffff;
+    for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+}
+
+function crc32OfFile(filePath) {
+    return new Promise((resolve, reject) => {
+        let crc = 0;
+        fs.createReadStream(filePath)
+            .on('data', (chunk) => { crc = crc32Update(crc, chunk); })
+            .on('end', () => resolve(crc))
+            .on('error', reject);
+    });
+}
+
+// Make zip entry names unique: "a.txt", "a (1).txt", ...
+function uniqueEntryNames(names) {
+    const used = new Set();
+    return names.map((name) => {
+        const safe = path.basename(name) || 'file';
+        let candidate = safe;
+        const ext = path.extname(safe);
+        const base = safe.slice(0, safe.length - ext.length);
+        for (let i = 1; used.has(candidate); i++) candidate = `${base} (${i})${ext}`;
+        used.add(candidate);
+        return candidate;
+    });
+}
+
+// Stream the files as an uncompressed ("stored") zip archive, with no extra dependency.
+async function streamZip(res, entries) {
+    const centralRecords = [];
+    let offset = 0;
+    const write = (buf) => new Promise((resolve, reject) => {
+        res.write(buf, (err) => (err ? reject(err) : resolve()));
+    });
+
+    for (const entry of entries) {
+        const nameBuf = Buffer.from(entry.name, 'utf8');
+        const crc = await crc32OfFile(entry.filePath);
+        const size = (await fs.promises.stat(entry.filePath)).size;
+
+        const local = Buffer.alloc(30);
+        local.writeUInt32LE(0x04034b50, 0);
+        local.writeUInt16LE(20, 4);       // version needed
+        local.writeUInt16LE(0x0800, 6);   // flags: UTF-8 names
+        local.writeUInt16LE(0, 8);        // method: stored
+        local.writeUInt16LE(0, 10);       // time
+        local.writeUInt16LE(0x21, 12);    // date (1980-01-01)
+        local.writeUInt32LE(crc, 14);
+        local.writeUInt32LE(size, 18);
+        local.writeUInt32LE(size, 22);
+        local.writeUInt16LE(nameBuf.length, 26);
+        local.writeUInt16LE(0, 28);
+        await write(Buffer.concat([local, nameBuf]));
+
+        await new Promise((resolve, reject) => {
+            const rs = fs.createReadStream(entry.filePath);
+            rs.on('error', reject);
+            rs.on('end', resolve);
+            rs.on('data', (chunk) => {
+                if (!res.write(chunk)) {
+                    rs.pause();
+                    res.once('drain', () => rs.resume());
+                }
+            });
+        });
+
+        centralRecords.push({ nameBuf, crc, size, offset });
+        offset += 30 + nameBuf.length + size;
+    }
+
+    const centralStart = offset;
+    let centralSize = 0;
+    for (const r of centralRecords) {
+        const c = Buffer.alloc(46);
+        c.writeUInt32LE(0x02014b50, 0);
+        c.writeUInt16LE(20, 4);
+        c.writeUInt16LE(20, 6);
+        c.writeUInt16LE(0x0800, 8);
+        c.writeUInt16LE(0, 10);
+        c.writeUInt16LE(0, 12);
+        c.writeUInt16LE(0x21, 14);
+        c.writeUInt32LE(r.crc, 16);
+        c.writeUInt32LE(r.size, 20);
+        c.writeUInt32LE(r.size, 24);
+        c.writeUInt16LE(r.nameBuf.length, 28);
+        c.writeUInt32LE(r.offset, 42);
+        const rec = Buffer.concat([c, r.nameBuf]);
+        centralSize += rec.length;
+        await write(rec);
+    }
+
+    const end = Buffer.alloc(22);
+    end.writeUInt32LE(0x06054b50, 0);
+    end.writeUInt16LE(centralRecords.length, 8);
+    end.writeUInt16LE(centralRecords.length, 10);
+    end.writeUInt32LE(centralSize, 12);
+    end.writeUInt32LE(centralStart, 16);
+    await write(end);
+    res.end();
+}
+
 // Multer config: store in uploads/ with unique filenames
 const storage = multer.diskStorage({
     destination: (req, file, cb) => cb(null, UPLOADS_DIR),
@@ -175,7 +335,10 @@ app.post('/upload-batch', (req, res, next) => {
         const expiresAt = Date.now() + FILE_EXPIRY_MS;
         const protocol = req.headers['x-forwarded-proto'] || req.protocol;
         const host = req.headers['x-forwarded-host'] || req.get('host');
+        const isBatch = req.files.length > 1;
+        const batchId = isBatch ? uuidv4() : null;
         const fileEntries = [];
+        const fileIds = [];
 
         for (const file of req.files) {
             const fileId = uuidv4();
@@ -186,20 +349,107 @@ app.post('/upload-batch', (req, res, next) => {
                 size: file.size,
                 expiresAt,
             });
+            fileIds.push(fileId);
             fileEntries.push({
                 id: fileId,
                 name: file.originalname,
                 size: file.size,
-                url: `${protocol}://${host}/download/${fileId}`,
+                url: isBatch
+                    ? `${protocol}://${host}/batch/${batchId}/file/${fileId}`
+                    : `${protocol}://${host}/download/${fileId}`,
             });
         }
 
-        res.json({
+        const body = {
             files: fileEntries,
             totalSize: fileEntries.reduce((s, f) => s + f.size, 0),
             expiresIn: '24 hours',
-        });
+        };
+
+        if (isBatch) {
+            uploadedBatches.set(batchId, { fileIds, expiresAt });
+            body.batchId = batchId;
+            body.url = `${protocol}://${host}/batch/${batchId}`;
+            body.zipUrl = `${protocol}://${host}/batch/${batchId}/zip`;
+        } else {
+            // A single file keeps working as before: one direct download link.
+            body.url = fileEntries[0].url;
+        }
+
+        res.json(body);
     });
+});
+
+// Batch page: lists the files in a batch with per-file and "download all" links
+app.get('/batch/:id', (req, res) => {
+    const batch = getLiveBatch(req, res);
+    if (!batch) return;
+
+    const id = encodeURIComponent(req.params.id);
+    const rows = batch.fileIds
+        .map((fileId) => ({ fileId, meta: uploadedFiles.get(fileId) }))
+        .filter((r) => r.meta)
+        .map(({ fileId, meta }) => `<li><span class="name">${escapeHtml(meta.originalName)}</span> <span class="size">${formatBytes(meta.size)}</span> <a href="/batch/${id}/file/${encodeURIComponent(fileId)}">Download</a></li>`)
+        .join('\n');
+    const expires = new Date(batch.expiresAt).toUTCString();
+
+    res.set('Content-Type', 'text/html; charset=utf-8');
+    res.send(`<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenDrop - shared files</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:640px;margin:40px auto;padding:0 16px;background:#0f1115;color:#e8eaed}
+h1{font-size:1.4rem}ul{list-style:none;padding:0}
+li{display:flex;gap:12px;align-items:center;padding:10px 12px;margin:8px 0;background:#1a1d24;border-radius:8px}
+.name{flex:1;word-break:break-all}.size{color:#9aa0a6;font-size:.85rem}
+a{color:#7aa7ff}.all{display:inline-block;margin:8px 0 16px;padding:10px 16px;background:#3b6df0;color:#fff;border-radius:8px;text-decoration:none}
+.note{color:#9aa0a6;font-size:.85rem}
+</style></head><body>
+<h1>${rows ? 'Shared files' : 'No files left'}</h1>
+<a class="all" href="/batch/${id}/zip">Download all (zip)</a>
+<ul>
+${rows}
+</ul>
+<p class="note">This link expires ${escapeHtml(expires)}.</p>
+</body></html>`);
+});
+
+// Download one file from a batch
+app.get('/batch/:id/file/:fileId', (req, res) => {
+    const batch = getLiveBatch(req, res);
+    if (!batch) return;
+    if (!batch.fileIds.includes(req.params.fileId)) {
+        return res.status(404).send('File not found in this batch.');
+    }
+    const meta = uploadedFiles.get(req.params.fileId);
+    if (!meta || !fs.existsSync(meta.filePath)) {
+        return res.status(404).send('File not found.');
+    }
+    res.download(meta.filePath, meta.originalName);
+});
+
+// Download every file in a batch as one zip
+app.get('/batch/:id/zip', async (req, res) => {
+    const batch = getLiveBatch(req, res);
+    if (!batch) return;
+
+    const files = batch.fileIds
+        .map((fileId) => uploadedFiles.get(fileId))
+        .filter((meta) => meta && fs.existsSync(meta.filePath));
+    if (files.length === 0) {
+        return res.status(404).send('Files not found.');
+    }
+
+    const names = uniqueEntryNames(files.map((m) => m.originalName));
+    const entries = files.map((m, i) => ({ name: names[i], filePath: m.filePath }));
+
+    res.set('Content-Type', 'application/zip');
+    res.set('Content-Disposition', 'attachment; filename="opendrop-files.zip"');
+    try {
+        await streamZip(res, entries);
+    } catch (err) {
+        res.destroy(err);
+    }
 });
 
 // Download endpoint
@@ -229,6 +479,9 @@ app.get('/download/:id', (req, res) => {
 // Periodic cleanup of expired files (every 30 minutes)
 setInterval(() => {
     const now = Date.now();
+    uploadedBatches.forEach((batch, id) => {
+        if (now > batch.expiresAt) removeBatch(id);
+    });
     uploadedFiles.forEach((meta, id) => {
         if (now > meta.expiresAt) {
             fs.unlink(meta.filePath, () => {});
@@ -377,4 +630,4 @@ if (require.main === module && process.env.NODE_ENV !== 'test') {
     startServer();
 }
 
-module.exports = { app, server, startServer };
+module.exports = { app, server, startServer, uploadedBatches, removeBatch };
