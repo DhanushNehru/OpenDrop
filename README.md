@@ -20,7 +20,7 @@ Transfer files across your local network directly from device to device using We
 </a>
 -->
 <a href="https://www.uneed.best/tool/opendrop" target="_blank" rel="noopener">
-  <img src="https://www.uneed.best/EMBED1.png" alt="Featured on Uneed" />
+  <img src="https://www.uneed.best/EMBED1.png" alt="Featured on Uneed" width="250" height="54" />
 </a>
 
 ## Table of Contents
