@@ -57,11 +57,25 @@ let batchReceivedSize = 0;
 // Sender state
 let outgoingBatch = null;
 
+// The signaling server sleeps when it has been idle and takes a while to come
+// back, so a slow first connection usually means it is starting up rather than
+// something being broken. Only say so after a connect attempt has been waiting,
+// so an ordinary fast connect never shows it.
+const WAKE_NOTICE_DELAY_MS = 4000;
+
 function connectSignaling() {
     updateStatus('connecting', 'Connecting...');
     ws = new WebSocket(SIGNALING_URL);
+    const socket = ws;
+
+    const wakeTimer = setTimeout(() => {
+        if (socket.readyState === WebSocket.CONNECTING) {
+            updateStatus('connecting', 'Waking the server...');
+        }
+    }, WAKE_NOTICE_DELAY_MS);
 
     ws.onopen = () => {
+        clearTimeout(wakeTimer);
         updateStatus('online', 'Connected');
     };
 
@@ -103,12 +117,14 @@ function connectSignaling() {
     };
 
     ws.onclose = () => {
+        clearTimeout(wakeTimer);
         updateStatus('offline', 'Disconnected');
         peers.forEach((_, id) => removePeer(id));
         setTimeout(connectSignaling, 3000); // Reconnect loop
     };
 
     ws.onerror = (err) => {
+        clearTimeout(wakeTimer);
         console.error('WebSocket error:', err);
         ws.close();
     };
